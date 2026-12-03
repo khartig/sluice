@@ -6,6 +6,7 @@ const { parseArgs } = require('node:util')
 const { loadOrCreateKeyPair, loadKeyPair, encodeZ32 } = require('./key-pair')
 const { startRelay } = require('./relay')
 const { DailyFileSink, StreamSink } = require('./log-sink')
+const { anyLimit, allowList } = require('./limits')
 
 const DEFAULT_RETENTION_DAYS = 3
 
@@ -30,6 +31,22 @@ Pairing log (off by default; it holds IP addresses and timing):
   --pairing-log-days <n>      delete a day's file once the day ended more
                               than <n> days ago (default: ${DEFAULT_RETENTION_DAYS})
   --pairing-log-no-addresses  leave IP addresses out of the records
+
+Limits (each off unless set; sizing in docs/LIMITS.md):
+  --max-pairing-bytes <size>  end a pairing once both legs together have
+                              carried more than <size>: bytes, or with
+                              kB, MB, GB, KiB, MiB, GiB
+  --max-pairing-time <time>   end a pairing this long after it matched:
+                              seconds, or with s, m, h
+  --max-sessions-per-ip <n>   refuse a session from an address that has
+                              <n> open
+  --max-pairings-per-ip <n>   end a pairing at once if an address of its
+                              already has <n> going; one whose two legs
+                              share an address counts once there
+  --ip-rate <n>/<time>        a burst of <n> sessions per address, which
+                              refills over <time> (e.g. 128/10m); a
+                              session's pairings past its first count too
+  --allow-ip <cidr,...>       refuse every address outside these
 
   -h, --help                  show this help
 `
@@ -74,6 +91,7 @@ async function main (argv, { stdout = process.stdout, stderr = process.stderr } 
     host: options.host,
     log: sink,
     includeAddresses: options.includeAddresses,
+    limits: options.limits,
     onWarning: (message) => stderr.write(`sluice: warning: ${message}\n`)
   })
 
@@ -84,7 +102,8 @@ async function main (argv, { stdout = process.stdout, stderr = process.stderr } 
       at: new Date().toISOString(),
       version,
       publicKey: hex,
-      includeAddresses: options.includeAddresses
+      includeAddresses: options.includeAddresses,
+      limits: options.limits
     })
   }
 
@@ -95,6 +114,7 @@ async function main (argv, { stdout = process.stdout, stderr = process.stderr } 
     `  key (hex): ${hex}`,
     `  key (z32): ${encodeZ32(keyPair.publicKey)}`,
     `  pairing log: ${describeLog(options)}`,
+    `  limits: ${describeLimits(options.limits)}`,
     ''
   ].join('\n'))
 
@@ -119,11 +139,17 @@ async function main (argv, { stdout = process.stdout, stderr = process.stderr } 
       type: 'relay-stop',
       at: new Date().toISOString(),
       sessions: { accepted: sessions.accepted, closed: sessions.closed },
-      pairings: { requested: pairings.requested, matched: pairings.matched, cancelled: pairings.cancelled }
+      pairings: { requested: pairings.requested, matched: pairings.matched, cancelled: pairings.cancelled },
+      ...(relay.limits ? { refused: relay.limits.refused, cut: relay.limits.cut } : {})
     })
     await sink.close()
   }
-  say.write(`sluice: stopped after ${sessions.accepted} sessions, ${pairings.matched} pairings matched of ${pairings.requested} requests\n`)
+  let limited = ''
+  if (relay.limits) {
+    const total = (/** @type {Record<string, number>} */ counts) => Object.values(counts).reduce((a, b) => a + b, 0)
+    limited = `; refused ${total(relay.limits.refused)} sessions, cut ${total(relay.limits.cut)} pairings`
+  }
+  say.write(`sluice: stopped after ${sessions.accepted} sessions, ${pairings.matched} pairings matched of ${pairings.requested} requests${limited}\n`)
   return 0
 }
 
@@ -142,12 +168,34 @@ function parse (argv) {
       'pairing-log': { type: 'string' },
       'pairing-log-days': { type: 'string' },
       'pairing-log-no-addresses': { type: 'boolean' },
+      'max-pairing-bytes': { type: 'string' },
+      'max-pairing-time': { type: 'string' },
+      'max-sessions-per-ip': { type: 'string' },
+      'max-pairings-per-ip': { type: 'string' },
+      'ip-rate': { type: 'string' },
+      'allow-ip': { type: 'string' },
       help: { type: 'boolean', short: 'h' }
     }
   })
   const retentionDays = values['pairing-log-days'] === undefined
     ? DEFAULT_RETENTION_DAYS
     : wholeNumber(values['pairing-log-days'], '--pairing-log-days', 1)
+  /** @type {import('./limits').LimitOptions} */
+  const limits = {}
+  const v = values
+  if (v['max-pairing-bytes'] !== undefined) limits.maxPairingBytes = parseSize(v['max-pairing-bytes'], '--max-pairing-bytes')
+  if (v['max-pairing-time'] !== undefined) limits.maxPairingMs = parseDuration(v['max-pairing-time'], '--max-pairing-time')
+  if (v['max-sessions-per-ip'] !== undefined) limits.maxSessionsPerIp = wholeNumber(v['max-sessions-per-ip'], '--max-sessions-per-ip', 1)
+  if (v['max-pairings-per-ip'] !== undefined) limits.maxPairingsPerIp = wholeNumber(v['max-pairings-per-ip'], '--max-pairings-per-ip', 1)
+  if (v['ip-rate'] !== undefined) limits.ipRate = parseRate(v['ip-rate'], '--ip-rate')
+  if (v['allow-ip'] !== undefined) {
+    limits.allowIps = v['allow-ip'].split(',').map((entry) => entry.trim())
+    try {
+      allowList(limits.allowIps)
+    } catch (err) {
+      throw new Error(`--allow-ip: ${/** @type {Error} */ (err).message}`)
+    }
+  }
   return {
     help: values.help === true,
     storage: values.storage ?? path.join(os.homedir(), '.sluice'),
@@ -157,8 +205,56 @@ function parse (argv) {
     bootstrap: values.bootstrap === undefined ? undefined : parseBootstrap(values.bootstrap),
     pairingLog: values['pairing-log'],
     retentionDays,
-    includeAddresses: values['pairing-log-no-addresses'] !== true
+    includeAddresses: values['pairing-log-no-addresses'] !== true,
+    limits: anyLimit(limits) ? limits : null
   }
+}
+
+const SIZE_UNITS = /** @type {Record<string, number>} */ ({
+  '': 1, b: 1, kb: 1e3, mb: 1e6, gb: 1e9, tb: 1e12, kib: 2 ** 10, mib: 2 ** 20, gib: 2 ** 30, tib: 2 ** 40
+})
+
+/**
+ * Bytes: `25000000`, `25MB`, `24MiB`, `2.5GB`. Units are SI (kB, MB, GB,
+ * TB) or binary (KiB, MiB, GiB, TiB), in any case.
+ * @param {string} text
+ * @param {string} flag
+ */
+function parseSize (text, flag) {
+  const match = /^(\d+(?:\.\d+)?)\s*([a-z]*)$/i.exec(text.trim())
+  const unit = match ? SIZE_UNITS[match[2].toLowerCase()] : undefined
+  const bytes = match && unit ? Math.floor(Number(match[1]) * unit) : NaN
+  if (!Number.isSafeInteger(bytes) || bytes < 1) {
+    throw new Error(`${flag} takes a size, such as 25MB or 24MiB, got ${JSON.stringify(text)}`)
+  }
+  return bytes
+}
+
+const DURATION_UNITS = /** @type {Record<string, number>} */ ({ '': 1000, s: 1000, m: 60_000, h: 3_600_000 })
+
+/**
+ * Milliseconds, from `90`, `90s`, `15m`, `1.5h`: seconds without a unit.
+ * @param {string} text
+ * @param {string} flag
+ */
+function parseDuration (text, flag) {
+  const match = /^(\d+(?:\.\d+)?)\s*([smh]?)$/i.exec(text.trim())
+  const ms = match ? Math.round(Number(match[1]) * DURATION_UNITS[match[2].toLowerCase()]) : NaN
+  if (!Number.isSafeInteger(ms) || ms < 1) {
+    throw new Error(`${flag} takes a time, such as 90, 90s, 15m, or 2h, got ${JSON.stringify(text)}`)
+  }
+  return ms
+}
+
+/**
+ * `<n>/<time>`: a bucket of n, refilled over the time.
+ * @param {string} text
+ * @param {string} flag
+ */
+function parseRate (text, flag) {
+  const at = text.indexOf('/')
+  if (at <= 0) throw new Error(`${flag} takes <n>/<time>, such as 128/10m, got ${JSON.stringify(text)}`)
+  return { count: wholeNumber(text.slice(0, at).trim(), flag, 1), periodMs: parseDuration(text.slice(at + 1), flag) }
 }
 
 /**
@@ -190,6 +286,20 @@ function describeLog (options) {
   const what = options.includeAddresses ? 'with addresses' : 'without addresses'
   if (options.pairingLog === '-') return `stdout, ${what}`
   return `${options.pairingLog}, ${what}, kept ${options.retentionDays} days`
+}
+
+/** @param {import('./limits').LimitOptions | null} limits */
+function describeLimits (limits) {
+  if (!limits) return 'none'
+  /** @type {string[]} */
+  const parts = []
+  if (limits.maxPairingBytes !== undefined) parts.push(`${limits.maxPairingBytes} bytes per pairing`)
+  if (limits.maxPairingMs !== undefined) parts.push(`${limits.maxPairingMs / 1000} s per pairing`)
+  if (limits.maxSessionsPerIp !== undefined) parts.push(`${limits.maxSessionsPerIp} sessions per address`)
+  if (limits.maxPairingsPerIp !== undefined) parts.push(`${limits.maxPairingsPerIp} pairings per address`)
+  if (limits.ipRate !== undefined) parts.push(`${limits.ipRate.count} sessions per address per ${limits.ipRate.periodMs / 1000} s`)
+  if (limits.allowIps !== undefined) parts.push(`only from ${limits.allowIps.join(', ')}`)
+  return parts.join('; ')
 }
 
 module.exports = { main, parse }

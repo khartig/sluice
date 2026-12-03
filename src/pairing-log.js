@@ -37,6 +37,9 @@ const CLIENT_RELAY_TIMEOUT_MS = 15000
 /** How long the token prefix that names a pairing in the records is, in hex. Enough to tell pairings apart, too short to claim one. */
 const PAIRING_ID_HEX = 16
 
+/** At most this many addresses are named in one `refusals` record; the rest are counted together. */
+const REFUSAL_ADDRESSES = 100
+
 /**
  * @typedef {Record<string, unknown>} LogRecord
  * @typedef {{ code: string | null, message: string }} ErrorInfo
@@ -55,7 +58,7 @@ const PAIRING_ID_HEX = 16
  * }} Leg
  * @typedef {{
  *   id: string, token: string, matchedAt: number, legs: Partial<Record<Side, Leg>>,
- *   firstClosed: Side | null, unpairedBy: Side | null, done: boolean
+ *   firstClosed: Side | null, unpairedBy: Side | null, cut: string | null, done: boolean
  * }} Pairing
  */
 
@@ -67,10 +70,13 @@ class PairingObserver {
    *   includeAddresses?: boolean,
    *   pollMs?: number,
    *   now?: () => number,
-   *   onWarning?: (message: string) => void
-   * }} options `stats` is the blind-relay server's
+   *   onWarning?: (message: string) => void,
+   *   refusalSummaryMs?: number
+   * }} options `stats` is the blind-relay server's. Refusals are summed and
+   *   written every `refusalSummaryMs`, not one record each, so a flood of
+   *   them cannot fill the log.
    */
-  constructor ({ stats, write, includeAddresses = true, pollMs = 100, now = Date.now, onWarning = () => {} }) {
+  constructor ({ stats, write, includeAddresses = true, pollMs = 100, now = Date.now, onWarning = () => {}, refusalSummaryMs = 60_000 }) {
     this._stats = stats
     this._write = write
     this._includeAddresses = includeAddresses
@@ -89,6 +95,11 @@ class PairingObserver {
     this._warnedUntapped = false
     /** @type {Set<() => void>} */
     this._idleWaiters = new Set()
+    this._refusalSummaryMs = refusalSummaryMs
+    /** @type {{ from: number, counts: Record<string, number>, addresses: Map<string, number>, otherAddresses: number } | null} */
+    this._refusals = null
+    /** @type {NodeJS.Timeout | null} */
+    this._refusalTimer = null
   }
 
   /** Whether a pairing still has an open leg. */
@@ -148,6 +159,55 @@ class PairingObserver {
     for (const request of this._pending.values()) this._endRequest(request, 'relay-stopped', at)
     this._pending.clear()
     this._stopPolling()
+    this._flushRefusals()
+  }
+
+  /**
+   * The relay's limits cut this pairing: its record says why. Called
+   * before the legs are destroyed, after this observer has seen the match.
+   * @param {string} token in hex
+   * @param {string} reason
+   */
+  markCut (token, reason) {
+    const pairing = this._pairings.get(token)
+    if (pairing && !pairing.done) pairing.cut ??= reason
+  }
+
+  /**
+   * The relay's limits refused a connection. Summed into the next
+   * `refusals` record.
+   * @param {string} reason
+   * @param {string | null} host
+   */
+  noteRefusal (reason, host) {
+    this._refusals ??= { from: this._now(), counts: {}, addresses: new Map(), otherAddresses: 0 }
+    const r = this._refusals
+    r.counts[reason] = (r.counts[reason] ?? 0) + 1
+    if (this._includeAddresses && host !== null) {
+      if (r.addresses.has(host) || r.addresses.size < REFUSAL_ADDRESSES) r.addresses.set(host, (r.addresses.get(host) ?? 0) + 1)
+      else r.otherAddresses++
+    }
+    if (!this._refusalTimer) {
+      this._refusalTimer = setTimeout(() => this._flushRefusals(), this._refusalSummaryMs)
+      this._refusalTimer.unref()
+    }
+  }
+
+  _flushRefusals () {
+    if (this._refusalTimer) clearTimeout(this._refusalTimer)
+    this._refusalTimer = null
+    const r = this._refusals
+    if (!r) return
+    this._refusals = null
+    this._write({
+      type: 'refusals',
+      from: iso(r.from),
+      to: iso(this._now()),
+      counts: r.counts,
+      ...(this._includeAddresses
+        ? { addresses: Object.fromEntries([...r.addresses].sort((a, b) => b[1] - a[1])), otherAddresses: r.otherAddresses }
+        : {})
+    })
   }
 
   /**
@@ -252,6 +312,7 @@ class PairingObserver {
         legs: {},
         firstClosed: null,
         unpairedBy: null,
+        cut: null,
         done: false
       }
       this._pairings.set(token, pairing)
@@ -377,6 +438,7 @@ class PairingObserver {
       durationMs: at - pairing.matchedAt,
       firstClosed: pairing.firstClosed,
       unpairedBy: pairing.unpairedBy,
+      cut: pairing.cut,
       relayStopped,
       sameAddress: initiator && responder && initiator.host !== null && responder.host !== null
         ? initiator.host === responder.host

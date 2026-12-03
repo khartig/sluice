@@ -108,3 +108,83 @@ test('--print-key with no key pair in --storage fails, and creates none', (t) =>
   assert.match(stderr, /^sluice: no key pair in .*storage/)
   assert.strictEqual(fs.existsSync(storage), false)
 })
+
+test('limit options: sizes, times, and rates in the units an operator writes', () => {
+  const { parse } = require('../src/cli')
+  assert.strictEqual(parse([]).limits, null, 'none unless set')
+  const { limits } = parse([
+    '--max-pairing-bytes', '25MB',
+    '--max-pairing-time', '15m',
+    '--max-sessions-per-ip', '32',
+    '--max-pairings-per-ip', '16',
+    '--ip-rate', '128/10m',
+    '--allow-ip', '10.0.0.0/8, 192.0.2.7'
+  ])
+  assert.deepStrictEqual(limits, {
+    maxPairingBytes: 25_000_000,
+    maxPairingMs: 900_000,
+    maxSessionsPerIp: 32,
+    maxPairingsPerIp: 16,
+    ipRate: { count: 128, periodMs: 600_000 },
+    allowIps: ['10.0.0.0/8', '192.0.2.7']
+  })
+  const bytes = (/** @type {string} */ text) => parse(['--max-pairing-bytes', text]).limits?.maxPairingBytes
+  assert.strictEqual(bytes('1000'), 1000)
+  assert.strictEqual(bytes('3MiB'), 3 * 1024 * 1024)
+  assert.strictEqual(bytes('2.5gb'), 2_500_000_000)
+  const time = (/** @type {string} */ text) => parse(['--max-pairing-time', text]).limits?.maxPairingMs
+  assert.strictEqual(time('90'), 90_000)
+  assert.strictEqual(time('1.5h'), 5_400_000)
+  assert.strictEqual(time('30s'), 30_000)
+
+  for (const [flag, bad, message] of /** @type {Array<[string, string, RegExp]>} */ ([
+    ['--max-pairing-bytes', '25 parsecs', /--max-pairing-bytes takes a size/],
+    ['--max-pairing-bytes', '0', /--max-pairing-bytes takes a size/],
+    ['--max-pairing-time', '10d', /--max-pairing-time takes a time/],
+    ['--max-sessions-per-ip', '0', /--max-sessions-per-ip must be a whole number from 1/],
+    ['--ip-rate', '128', /--ip-rate takes <n>\/<time>/],
+    ['--ip-rate', '0/10m', /--ip-rate must be a whole number from 1/],
+    ['--allow-ip', 'example.com', /--allow-ip: not an IP address or subnet/]
+  ])) {
+    assert.throws(() => parse([flag, bad]), message, `${flag} ${bad}`)
+  }
+})
+
+test('with limits set, the relay says so at start, logs them, and totals what it refused and cut at stop', async (t) => {
+  const testnet = await createTestnet(3)
+  t.after(() => testnet.destroy())
+  const dir = tempDir(t)
+  const bootstrap = testnet.bootstrap.map(({ host, port }) => `${host}:${port}`).join(',')
+  const child = spawn(process.execPath, [
+    BIN, '--storage', path.join(dir, 'storage'), '--bootstrap', bootstrap, '--pairing-log', '-',
+    '--max-pairing-bytes', '1MB', '--allow-ip', '10.0.0.0/8'
+  ], { stdio: ['ignore', 'pipe', 'pipe'] })
+  t.after(() => { if (child.exitCode === null) child.kill('SIGKILL') })
+  let stdout = ''
+  let stderr = ''
+  child.stdout.on('data', (chunk) => { stdout += chunk })
+  child.stderr.on('data', (chunk) => { stderr += chunk })
+  await until(() => /limits: /.test(stderr), 15000)
+  assert.match(stderr, /limits: 1000000 bytes per pairing; only from 10\.0\.0\.0\/8/)
+  const hex = /** @type {RegExpExecArray} */ (/key \(hex\): ([0-9a-f]{64})/.exec(stderr))[1]
+
+  // 127.0.0.1 is not on the list.
+  const refused = natNode(t, testnet.bootstrap).connect(Buffer.from(hex, 'hex'))
+  const code = await new Promise((resolve) => {
+    refused.once('open', () => resolve('open'))
+    refused.once('error', (/** @type {any} */ err) => resolve(err.code))
+  })
+  assert.strictEqual(code, 'PEER_CONNECTION_FAILED')
+
+  const exited = new Promise((resolve) => child.once('exit', (status) => resolve(status)))
+  child.kill('SIGTERM')
+  assert.strictEqual(await exited, 0)
+  assert.match(stderr, /stopped after 0 sessions, 0 pairings matched of 0 requests; refused 1 sessions, cut 0 pairings/)
+  const records = stdout.trim().split('\n').map((line) => JSON.parse(line))
+  assert.deepStrictEqual(records[0].limits, { maxPairingBytes: 1_000_000, allowIps: ['10.0.0.0/8'] })
+  const summary = records.find((r) => r.type === 'refusals')
+  assert.deepStrictEqual(summary.counts, { allowlist: 1 })
+  const stop = records.at(-1)
+  assert.strictEqual(stop.type, 'relay-stop')
+  assert.deepStrictEqual(stop.refused, { allowlist: 1, sessions: 0, rate: 0 })
+})

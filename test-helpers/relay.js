@@ -9,9 +9,9 @@ const { startRelay } = require('../src/relay')
  * A testnet and a sluice relay on it, with its pairing log collected in
  * `records`. Torn down with the test.
  * @param {import('node:test').TestContext} t
- * @param {{ includeAddresses?: boolean }} [options]
+ * @param {{ includeAddresses?: boolean, limits?: import('../src/limits').LimitOptions }} [options]
  */
-async function relayOnTestnet (t, { includeAddresses = true } = {}) {
+async function relayOnTestnet (t, { includeAddresses = true, limits } = {}) {
   const testnet = await createTestnet(3)
   /** @type {any[]} */
   const records = []
@@ -20,7 +20,10 @@ async function relayOnTestnet (t, { includeAddresses = true } = {}) {
     bootstrap: testnet.bootstrap,
     log: { write: (record) => records.push(record) },
     includeAddresses,
-    pollMs: 20
+    pollMs: 20,
+    limits,
+    limitPollMs: 10,
+    refusalSummaryMs: 50
   })
   t.after(async () => {
     await relay.close()
