@@ -85,6 +85,8 @@ WantedBy=multi-user.target
 
 Point `ExecStart` at what `command -v sluice` printed, and pick any
 free port. Leave out the `--pairing-log` options to run without the log.
+Add limits to the same line, such as `--max-pairing-bytes 25MB --ip-rate
+128/10m`. [LIMITS.md](LIMITS.md) has how to size them.
 That is the default, and the log holds client IP addresses
 ([PAIRING-LOG.md](PAIRING-LOG.md)).
 

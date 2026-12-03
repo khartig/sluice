@@ -5,8 +5,8 @@ A relay host for groups that run their own blind relay: Holepunch's
 Pear's `pear blind-relay start` bundles, with limits and privacy settings
 an operator chooses.
 
-Status: first version. A wire-compatible relay with an opt-in log of
-each pairing, and no limits yet.
+Status: a wire-compatible relay with an opt-in log of each pairing, and
+limits per pairing and per IP address, each off unless set.
 
 ## Why it exists
 
@@ -31,7 +31,7 @@ leaves that trade to whoever runs the relay
 
 - blind-relay's `Server` and its pairing protocol, unchanged, with the
   native forwarding it already does.
-- hyperdht's server, including its `firewall` hook, for refusing
+- hyperdht's server and its `firewall` hook, which refuses
   connections.
 - The counters udx-native keeps on each relayed stream. Measured on
   2026-11-18 in Adhal's test setup: a relay-side stream's
@@ -49,6 +49,7 @@ installs a `sluice` command:
 npm install --global sluice-relay
 sluice                                  # relay on the public DHT
 sluice --pairing-log ./pairing-log      # and log each pairing
+sluice --max-pairing-bytes 25MB --ip-rate 128/10m   # with limits
 ```
 
 From a clone, `pnpm install --frozen-lockfile` and then
@@ -71,8 +72,14 @@ and blind-relay's totals are printed.
 - **The relay.** Every connection gets blind-relay's `Server`, wired as
   Pear's relay wires it (Adhal's
   [RELAY-HOSTS.md](https://github.com/khartig/adhal/blob/main/docs/RELAY-HOSTS.md)
-  §1). There are no caps and no allowlist: every connection is accepted
-  and every pairing relayed.
+  §1). With no limits set, every connection is accepted and every
+  pairing relayed.
+- **Limits,** each off unless set. Per pairing: bytes, across both legs,
+  and time. Per IP address: open sessions, a rate of new sessions,
+  pairings going at once, and an allowlist. A pairing a limit cuts ends
+  as it does through Adhal's own test relay, and Adhal resumes it. What
+  each limit does, what a client sees, and how to size each one for
+  Adhal is in [docs/LIMITS.md](docs/LIMITS.md).
 - **The pairing log,** off by default: one record per pairing, per
   unmatched request, and per session, with times, byte counts, which leg
   closed first, and how. What it holds, how long it is kept, and what
@@ -83,7 +90,12 @@ and blind-relay's totals are printed.
 ```sh
 pnpm test        # node --test, on a local hyperdht testnet
 pnpm typecheck   # tsc --noEmit over the JSDoc types
+ADHAL_DIR=../adhal node --test test/adhal.test.js   # Adhal's CLIs against a capped sluice
 ```
+
+The last needs a clone of Adhal with its dependencies installed. It runs
+Adhal's gate 5 cut-off case against sluice: a drop cut by sluice's byte
+cap, the message both CLIs give, and the resume.
 
 Dependencies are pinned exactly, and CI fails on any advisory that
 `pnpm audit` or OSV-Scanner reports:

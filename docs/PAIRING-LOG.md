@@ -40,7 +40,10 @@ or milliseconds relative to a pairing's match, negative before it.
 ### `relay-start`, `relay-stop`
 
 When the relay started and stopped, its version and public key, and at
-the stop blind-relay's totals of sessions and pairings.
+the stop blind-relay's totals of sessions and pairings. `relay-start` has
+the limits set (`limits`, `null` for none), and with limits set
+`relay-stop` has what they refused (`refused`, by reason) and cut (`cut`,
+by reason). [LIMITS.md](LIMITS.md) says what each limit does.
 
 ### `session`: one control connection, written when it closes
 
@@ -64,6 +67,7 @@ which it asks for pairings. Adhal opens one per relay dial.
 | `matchedAt`, `endedAt`, `durationMs` | When the second request arrived and both legs were created, and when the last leg closed |
 | `firstClosed` | `initiator` or `responder`: the leg that closed first |
 | `unpairedBy` | The side that ended it with an unpair message, or `null` |
+| `cut` | The limit that ended it, or `null`: `bytes`, `time`, `ip-pairings` (an address of its already had as many pairings going as allowed, so it was ended at once), or `rate` (a pairing past its session's first, with the address's rate used up) |
 | `relayStopped` | `true` if the relay stopped with a leg still open, so the record was written without its close |
 | `sameAddress` | Whether both legs' clients had the same IP address, or `null` if a leg never connected |
 | `legs.initiator`, `legs.responder` | One object per leg, below |
@@ -113,6 +117,18 @@ How to read them:
 
 blind-relay never expires a waiting request itself. One stays until its
 session closes or an unpair arrives.
+
+### `refusals`: connections the limits refused, summed each minute
+
+Written a minute after the first refusal since the last such record, and
+at stop. One record per refusal would let a flood fill the log.
+
+| Field | Meaning |
+| --- | --- |
+| `from`, `to` | The minute it covers: from the first refusal to when it was written |
+| `counts` | Refusals by reason: `allowlist`, `sessions` (the address had as many open as allowed), `rate` (its burst was used up) |
+| `addresses` | Refusals by IP address, most first, at most 100. Left out with `--pairing-log-no-addresses` |
+| `otherAddresses` | Refusals from addresses past those 100 |
 
 ## How it is observed
 

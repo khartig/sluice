@@ -23,6 +23,7 @@
     "bin",
     "src",
     "docs/PAIRING-LOG.md",
+    "docs/LIMITS.md",
     "docs/DEPLOYING.md"
   ],
   "bin": {
