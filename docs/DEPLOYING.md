@@ -85,17 +85,20 @@ WantedBy=multi-user.target
 
 Point `ExecStart` at what `command -v sluice` printed, and pick any
 free port. Leave out the `--pairing-log` options to run without the log.
-Add limits to the same line, such as `--max-pairing-bytes 25MB --ip-rate
-128/10m`. [LIMITS.md](LIMITS.md) has how to size them.
 That is the default, and the log holds client IP addresses
 ([PAIRING-LOG.md](PAIRING-LOG.md)).
+
+Limits go on the same line, such as `--max-pairing-bytes 25MB --ip-rate
+128/10m`. Each is off unless set; [LIMITS.md](LIMITS.md) has how to size
+them. An older sluice exits with a usage error on a flag it doesn't
+know, so take the limit flags out before downgrading.
 
 Then:
 
 ```sh
 sudo systemctl daemon-reload
 sudo systemctl enable --now sluice
-journalctl -u sluice -n 20           # prints the relay's key
+sudo journalctl -u sluice -n 20      # prints the relay's key
 sudo -u sluice sluice --storage /var/lib/sluice --print-key
 ```
 
