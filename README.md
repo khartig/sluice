@@ -5,8 +5,12 @@ A relay host for groups that run their own blind relay: Holepunch's
 Pear's `pear blind-relay start` bundles, with limits and privacy settings
 an operator chooses.
 
-Status: a wire-compatible relay with an opt-in log of each pairing, and
-limits per pairing and per IP address, each off unless set.
+Status: 0.1.0, the first release. A wire-compatible relay with an
+opt-in log of each pairing, and limits per pairing and per IP address,
+each off unless set. Verified on real networks with Adhal's CLIs: 40
+relayed drops between two randomized NATs, through sluice with its
+limits set, on 2026-12-04 (Adhal's
+[RELAY-HOSTS.md](https://github.com/khartig/adhal/blob/main/docs/RELAY-HOSTS.md)).
 
 ## Why it exists
 
